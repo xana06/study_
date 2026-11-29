@@ -34,8 +34,13 @@ MeioSaldo --> "-clientes 1" ISubClientes
 MeioPagamento ..> Compra
 
 note right of MeioPagamento
-  Novos meios (dinheiro, cartão de refeição, vale de devolução)
-  implementam MeioPagamento e são registados em meios com o seu codMeio.
+  Novos meios (Anexo A) implementam MeioPagamento e são
+  registados em meios com o seu codMeio:
+  - dinheiro: cobra o valor;
+  - cartão de refeição: cobra no máximo a soma das linhas
+    de c.getLinhas() com artigo.isAlimentar();
+  - vale de devolução: cobra mínimo(montante, valor);
+    o resto do vale perde-se.
 end note
 
 @enduml

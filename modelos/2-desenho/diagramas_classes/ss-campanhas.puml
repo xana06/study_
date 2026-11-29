@@ -15,6 +15,7 @@ abstract class Campanha {
   -fim: LocalDateTime
   +emVigor(instante: LocalDateTime): boolean
   +{abstract} desconto(c: Compra): float
+  +acumulado(c: Compra): float
 }
 
 class CampanhaLeve2Pague1 {
@@ -34,5 +35,17 @@ Campanha ..> Compra
 note bottom of CampanhaLeve2Pague1
   Avalia c.getLinhas() filtrando pelo instante de registo
   de cada linha (emVigor(linha.getInstante())).
+end note
+
+
+note right of Campanha
+  acumulado(c) devolve 0 por omissão.
+  Novos tipos (Anexo A) especializam Campanha e são
+  registados em campanhas com o seu código:
+  - percentagem num artigo, quantidade, desconto cruzado:
+    redefinem desconto(c), lendo c.getLinhas();
+  - cupão pessoal: compara c.getCodCartao() com o titular;
+  - acumulação no cartão: desconto(c) = 0 e redefine
+    acumulado(c), creditado no cartão ao concluir a compra.
 end note
 @enduml

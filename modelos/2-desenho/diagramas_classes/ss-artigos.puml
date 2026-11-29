@@ -19,8 +19,10 @@ class Etiqueta {
 class Artigo {
   -codigo: CodigoArtigo
   -designacao: String
+  -alimentar: boolean
   +getCodigo(): CodigoArtigo
   +getDesignacao(): String
+  +isAlimentar(): boolean
 }
 
 ISubArtigos <|.. SubArtigosFacade

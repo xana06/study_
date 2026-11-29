@@ -13,16 +13,23 @@ UI -> F ++ : calcularTotalAPagar(codCompra)
 F -> CA ++ : desconto = aplicarCampanhas(codCompra)
 CA -> CO ++ : c = obterCompra(codCompra)
 deactivate CO
-note right of CA : desconto = 0
+note right of CA : desconto = 0, acumulado = 0
 CA -> M ++ : todas = values()
 deactivate M
 loop camp : todas
   CA -> K ++ : d = desconto(c)
   ref over K : CampanhaLeve2Pague1.desconto(c)
   K -->> CA -- : d
-  note right of CA : desconto = desconto + d
+  CA -> K ++ : a = acumulado(c)
+  deactivate K
+  note right of CA
+    desconto = desconto + d
+    acumulado = acumulado + a
+  end note
 end
 CA -> CO ++ : registarDesconto(codCompra, desconto)
+deactivate CO
+CA -> CO ++ : registarAcumulado(codCompra, acumulado)
 deactivate CO
 CA -->> F -- : desconto
 F -> CO ++ : total = calcularValorTotal(codCompra)

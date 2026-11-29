@@ -5,6 +5,7 @@ title Subsistema SubClientes
 interface ISubClientes <<interface>> {
   +existeCartao(codCartao: CodigoCartao): boolean
   +debitarSaldo(codCartao: CodigoCartao, valorMaximo: float): float
+  +creditarSaldo(codCartao: CodigoCartao, valor: float): void
 }
 
 class SubClientesFacade {
@@ -15,6 +16,7 @@ class CartaoCliente {
   -saldo: float
   +getSaldo(): float
   +debitar(valorMaximo: float): float
+  +creditar(valor: float): void
 }
 
 ISubClientes <|.. SubClientesFacade

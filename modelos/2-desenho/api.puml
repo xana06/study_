@@ -19,6 +19,7 @@ interface ICheckoutLN <<interface>> {
 interface ISubClientes <<interface>> {
     + existeCartao(codCartao: CodigoCartao): boolean
     + debitarSaldo(codCartao: CodigoCartao, valorMaximo: float): float
+    + creditarSaldo(codCartao: CodigoCartao, valor: float): void
 }
 
 interface ISubCompras <<interface>> {
@@ -35,6 +36,7 @@ interface ISubCompras <<interface>> {
     + marcarNaoAdmissivel(codCompra: CodigoCompra): void
     + registarDesconto(codCompra: CodigoCompra, desconto: float): void
     + registarPagamento(codCompra: CodigoCompra, codMeio: String, valor: float): void
+    + registarAcumulado(codCompra: CodigoCompra, acumulado: float): void
 }
 
 interface ISubArtigos <<interface>> {

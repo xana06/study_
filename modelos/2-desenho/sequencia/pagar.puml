@@ -29,10 +29,8 @@ end
 P -> C ++ : valor = valorEmDivida()
 deactivate C
 P -> K ++ : cobrado = cobrar(c, valor)
-ref over K
-  MeioSaldo.cobrar(c, valor)
-  MeioCartaoBancario.cobrar(c, valor)
-end ref
+ref over K : MeioSaldo.cobrar(c, valor)
+note right of K : MeioCartaoBancario: cobrado = valor
 K -->> P -- : cobrado
 P -> CO ++ : registarPagamento(codCompra, codMeio, cobrado)
 deactivate CO

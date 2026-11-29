@@ -1,7 +1,4 @@
-@startuml usecaseAlias <.. usecaseAlias : label
-
+' Estilo comum aos diagramas de classes
 hide circle
 hide empty members
 skinparam classAttributeIconSize 0
-
-@enduml
