@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"sort"
-	"sync"
 	"time"
 
 	"cc-tp2-pl7-g04/pkg/config"
@@ -28,7 +27,6 @@ func Run(ctx context.Context, id string, cfg *config.Config) error {
 
 	ctx, cancel := context.WithTimeout(ctx, cfg.Duration)
 	defer cancel()
-	subscriptions := newSubscriptions()
 
 	// Socket UDP aberto ANTES da sessão, para o broker saber para onde entregar.
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{})
@@ -46,7 +44,7 @@ func Run(ctx context.Context, id string, cfg *config.Config) error {
 		receive(udp, log)
 	}()
 
-	err = session(ctx, t0, id, cfg, uint16(udp.LocalAddr().(*net.UDPAddr).Port), subscriptions)
+	err = session(ctx, t0, id, cfg, uint16(udp.LocalAddr().(*net.UDPAddr).Port))
 	if err != nil && ctx.Err() == nil {
 		cancel()
 		<-recvDone
@@ -60,14 +58,15 @@ func Run(ctx context.Context, id string, cfg *config.Config) error {
 
 // session faz o Hello, as subscrições iniciais e as ações "at"; depois fica
 // à espera do fim (ou do fecho da sessão pelo broker).
-func session(ctx context.Context, t0 time.Time, id string, cfg *config.Config, udpPort uint16, subscriptions *subscriptions) error {
+func session(ctx context.Context, t0 time.Time, id string, cfg *config.Config, udpPort uint16) error {
 	// t0 foi tomado no arranque do processo (antes deste retry): "at" conta daí.
 	ctrl, err := protocol.DialRetry(ctx, cfg.BrokerControl, protocol.DialRetryInterval, protocol.DialRetryMax)
 	if err != nil {
 		return fmt.Errorf("subscriber: %w", err)
 	}
 	defer ctrl.Close()
-	context.AfterFunc(ctx, func() { ctrl.Close() })
+	stop := context.AfterFunc(ctx, func() { ctrl.Close() })
+	defer stop()
 
 	var seq uint16
 	call := func(typ uint8, payload []byte) ([]byte, error) {
@@ -103,7 +102,6 @@ func session(ctx context.Context, t0 time.Time, id string, cfg *config.Config, u
 		if _, err := call(protocol.TypeSubscribe, p); err != nil {
 			return fmt.Errorf("subscriber: subscribe %s: %w", s.Filter, err)
 		}
-		subscriptions.set(s.Filter, uint8(s.QoS))
 	}
 
 	// Ações "at" por ordem temporal.
@@ -132,39 +130,12 @@ func session(ctx context.Context, t0 time.Time, id string, cfg *config.Config, u
 		if _, err := call(typ, p); err != nil {
 			return fmt.Errorf("subscriber: at %v: %w", a.At, err)
 		}
-		if a.Unsubscribe {
-			subscriptions.delete(a.Filter)
-		} else {
-			subscriptions.set(a.Filter, uint8(a.QoS))
-		}
 	}
 
 	// Sem mais ações: espera ociosa até o broker fechar a sessão ou ctx acabar.
 	_ = ctrl.SetReadDeadline(time.Time{})
 	_, _ = io.Copy(io.Discard, ctrl)
 	return nil
-}
-
-// subscriptions guarda as subscrições ativas deste processo.
-type subscriptions struct {
-	mu      sync.RWMutex
-	filters map[string]uint8
-}
-
-func newSubscriptions() *subscriptions {
-	return &subscriptions{filters: map[string]uint8{}}
-}
-
-func (s *subscriptions) set(filter string, qos uint8) {
-	s.mu.Lock()
-	s.filters[filter] = qos
-	s.mu.Unlock()
-}
-
-func (s *subscriptions) delete(filter string) {
-	s.mu.Lock()
-	delete(s.filters, filter)
-	s.mu.Unlock()
 }
 
 // receive confirma e regista as entregas. O QoS efetivo vem no cabeçalho:

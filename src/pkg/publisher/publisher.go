@@ -64,11 +64,18 @@ func Run(ctx context.Context, id string, cfg *config.Config) error {
 	if err != nil {
 		return fmt.Errorf("publisher: %w", err)
 	}
-	defer conn.Close()
 
 	acks := newTracker(conn)
-	go acks.receive()
-	go acks.retransmitLoop(ctx)
+	runCtx, stop := context.WithCancel(ctx)
+	var bg sync.WaitGroup
+	bg.Add(2)
+	go func() { defer bg.Done(); acks.receive() }()
+	go func() { defer bg.Done(); acks.retransmitLoop(runCtx) }()
+	defer func() {
+		stop()
+		conn.Close()
+		bg.Wait()
+	}()
 
 	var n atomic.Uint64 // contador por sessão -> message_id único e SeqNum
 	var wg sync.WaitGroup

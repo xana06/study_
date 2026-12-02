@@ -100,43 +100,47 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 func (s *Server) sender(sub *Subscriber) {
 	defer s.wg.Done()
 	for {
-		select {
-		case d := <-sub.out:
-			seq := sub.seq
-			sub.seq++
-			pkt := protocol.RewriteEvent(d.pkt, seq, d.qos)
-			ack := s.state.AddPending(sub, seq, d.messageID)
-			start := time.Now()
-			rto := protocol.RTOInitial
-			delivered := false
-			for !delivered {
-				if _, err := s.udp.WriteToUDP(pkt, sub.Addr); err != nil {
-					s.warn("fan-out para %s: %v", sub.Addr, err)
-				}
-				// A espera nunca ultrapassa o instante de expulsão.
-				remaining := s.cfg.EvictAfter - time.Since(start)
-				timer := time.NewTimer(min(rto, max(remaining, 0)))
-				select {
-				case <-ack:
-					timer.Stop()
-					delivered = true
-				case <-timer.C:
-					if time.Since(start) >= s.cfg.EvictAfter {
-						s.warn("a remover subscritor inativo %s: sem ACK há %v", sub.ID, s.cfg.EvictAfter)
-						s.state.Remove(sub) // descarta a fila e fecha o TCP
-						return
-					}
-					rto = min(rto*2, protocol.RTOMax)
-				case <-sub.done:
-					timer.Stop()
-					s.state.RemovePending(sub)
+		d, ok := sub.out.Dequeue()
+		if !ok {
+			select {
+			case <-sub.out.Notify():
+				continue
+			case <-sub.done:
+				return
+			}
+		}
+		seq := sub.seq
+		sub.seq++
+		pkt := protocol.RewriteEvent(d.pkt, seq, d.qos)
+		ack := s.state.AddPending(sub, seq, d.messageID)
+		start := time.Now()
+		rto := protocol.RTOInitial
+		delivered := false
+		for !delivered {
+			if _, err := s.udp.WriteToUDP(pkt, sub.Addr); err != nil {
+				s.warn("fan-out para %s: %v", sub.Addr, err)
+			}
+			// A espera nunca ultrapassa o instante de expulsão.
+			remaining := s.cfg.EvictAfter - time.Since(start)
+			timer := time.NewTimer(min(rto, max(remaining, 0)))
+			select {
+			case <-ack:
+				timer.Stop()
+				delivered = true
+			case <-timer.C:
+				if time.Since(start) >= s.cfg.EvictAfter {
+					s.warn("a remover subscritor inativo %s: sem ACK há %v", sub.ID, s.cfg.EvictAfter)
+					s.state.Remove(sub) // descarta a fila e fecha o TCP
 					return
 				}
+				rto = min(rto*2, protocol.RTOMax)
+			case <-sub.done:
+				timer.Stop()
+				s.state.RemovePending(sub)
+				return
 			}
-			s.state.RemovePending(sub)
-		case <-sub.done:
-			return
 		}
+		s.state.RemovePending(sub)
 	}
 }
 
@@ -144,10 +148,8 @@ func (s *Server) sender(sub *Subscriber) {
 // com QoS efetivo = min(QoS da publicação, QoS da subscrição).
 func (s *Server) forward(datagram []byte, ev protocol.Event, pubQoS uint8) {
 	for _, m := range s.state.Match(ev.Topic, protocol.TopicMatches) {
-		select {
-		case m.sub.out <- delivery{pkt: datagram, messageID: ev.MessageID, qos: min(pubQoS, m.qos)}:
-		default: // fila cheia: descarta (UDP) em vez de bloquear o leitor
-			s.drops.Add(1)
+		if !m.sub.out.Enqueue(delivery{pkt: datagram, messageID: ev.MessageID, qos: min(pubQoS, m.qos)}) {
+			s.drops.Add(1) // teto de segurança atingido: descarta sem bloquear
 		}
 	}
 }

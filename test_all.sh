@@ -558,6 +558,117 @@ assert_equal "$((RC_SB + RC_SS + RC_SP))" 0 "Os 3 processos terminaram com códi
 assert_equal "$(wc -l < /tmp/test_simul_pub.log 2>/dev/null || echo 0)" 10 "Arranque simultâneo: publicador registou 10 mensagens"
 assert_equal "$(wc -l < /tmp/test_simul_sub.log 2>/dev/null || echo 0)" 10 "Arranque simultâneo: subscritor recebeu 10 mensagens"
 
+
+# ---------------------------------------------------------
+# 11. TESTE DE FILTROS SOBREPOSTOS (uma cópia por subscritor)
+# ---------------------------------------------------------
+log_info "11. Testar filtros sobrepostos (uma cópia apenas, QoS mais forte)..."
+
+cat << 'EOF' > /tmp/test_ov_broker.conf
+bind = 127.0.0.1
+control_port = 19410
+data_port = 19411
+duration = 10
+evict_after = 10
+EOF
+
+cat << 'EOF' > /tmp/test_ov_sub.conf
+broker_control = 127.0.0.1:19410
+log = /tmp/test_ov_sub.log
+duration = 7
+subscribe = north/* qos=1
+subscribe = north/station7/* qos=2
+subscribe = north/station7/temperature qos=1
+EOF
+
+cat << 'EOF' > /tmp/test_ov_pub.conf
+broker_control = 127.0.0.1:19410
+log = /tmp/test_ov_pub.log
+start_after = 1
+drain = 3
+publish = north/station7/temperature qos=2 count=8 rate=4
+EOF
+
+rm -f /tmp/test_ov_*.log
+
+./run.sh broker --id ov_b --config /tmp/test_ov_broker.conf >/dev/null 2>&1 &
+PID_OV_B=$!
+./run.sh subscriber --id ov_s --config /tmp/test_ov_sub.conf >/dev/null 2>&1 &
+PID_OV_S=$!
+./run.sh publisher --id ov_p --config /tmp/test_ov_pub.conf >/dev/null 2>&1 &
+PID_OV_P=$!
+
+wait $PID_OV_P 2>/dev/null
+sleep 1
+kill $PID_OV_B $PID_OV_S 2>/dev/null
+wait $PID_OV_B $PID_OV_S 2>/dev/null
+
+OV_SUB_COUNT=$(wc -l < /tmp/test_ov_sub.log 2>/dev/null || echo 0)
+assert_equal "$OV_SUB_COUNT" 8 "Filtros sobrepostos: entregue exatamente 1 cópia por publicação"
+
+# ---------------------------------------------------------
+# 12. TESTE DE AÇÕES DINÂMICAS (at subscribe / at unsubscribe)
+# ---------------------------------------------------------
+log_info "12. Testar ações dinâmicas 'at' (unsubscribe e subscribe em execução)..."
+
+cat << 'EOF' > /tmp/test_at_broker.conf
+bind = 127.0.0.1
+control_port = 19420
+data_port = 19421
+duration = 12
+evict_after = 10
+EOF
+
+cat << 'EOF' > /tmp/test_at_sub.conf
+broker_control = 127.0.0.1:19420
+log = /tmp/test_at_sub.log
+duration = 8
+subscribe = north/station7/humidity qos=2
+at = 3 unsubscribe=north/station7/humidity
+at = 5 subscribe=north/station7/temperature qos=1
+EOF
+
+cat << 'EOF' > /tmp/test_at_pub.conf
+broker_control = 127.0.0.1:19420
+log = /tmp/test_at_pub.log
+start_after = 1
+drain = 2
+publish = north/station7/humidity qos=2 count=6 rate=1
+publish = north/station7/temperature qos=1 count=6 rate=1
+EOF
+
+rm -f /tmp/test_at_*.log
+
+./run.sh broker --id at_b --config /tmp/test_at_broker.conf >/dev/null 2>&1 &
+PID_AT_B=$!
+./run.sh subscriber --id at_s --config /tmp/test_at_sub.conf >/dev/null 2>&1 &
+PID_AT_S=$!
+./run.sh publisher --id at_p --config /tmp/test_at_pub.conf >/dev/null 2>&1 &
+PID_AT_P=$!
+
+wait $PID_AT_P 2>/dev/null
+wait $PID_AT_S 2>/dev/null
+kill $PID_AT_B 2>/dev/null
+wait $PID_AT_B 2>/dev/null
+
+AT_HUM=$(grep -c "north/station7/humidity" /tmp/test_at_sub.log 2>/dev/null || true)
+AT_TEMP=$(grep -c "north/station7/temperature" /tmp/test_at_sub.log 2>/dev/null || true)
+if [ "$AT_HUM" -ge 1 ] && [ "$AT_HUM" -le 4 ]; then
+    echo -e "${GREEN}[PASS]${NC} at unsubscribe interrompeu humidity a meio (Recebidas: $AT_HUM/6)"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "${RED}[FAIL]${NC} at unsubscribe não interrompeu humidity como esperado (Recebidas: $AT_HUM/6)"
+    FAILED=$((FAILED + 1))
+fi
+if [ "$AT_TEMP" -ge 1 ] && [ "$AT_TEMP" -le 4 ]; then
+    echo -e "${GREEN}[PASS]${NC} at subscribe ativou temperature a meio (Recebidas: $AT_TEMP/6)"
+    PASSED=$((PASSED + 1))
+else
+    echo -e "${RED}[FAIL]${NC} at subscribe não ativou temperature como esperado (Recebidas: $AT_TEMP/6)"
+    FAILED=$((FAILED + 1))
+fi
+
+
 # ---------------------------------------------------------
 # RESUMO FINAL
 # ---------------------------------------------------------

@@ -101,6 +101,35 @@ func (f *fakeSub) ack(t *testing.T, to *net.UDPAddr, h protocol.Header, id strin
 	}
 }
 
+func (f *fakeSub) call(t *testing.T, typ uint8, seq uint16, p []byte) {
+	t.Helper()
+	if err := protocol.WriteFrame(f.tcp, protocol.NewHeader(typ, 0, seq, len(p)), p); err != nil {
+		t.Fatal(err)
+	}
+	h, _, err := protocol.ReadFrame(f.tcp, 2*time.Second)
+	if err != nil || h.Flags != protocol.FlagOK {
+		t.Fatalf("resposta SubControl inesperada: %+v %v", h, err)
+	}
+}
+
+func (f *fakeSub) subscribe(t *testing.T, seq uint16, filter string, qos uint8) {
+	t.Helper()
+	p, err := protocol.EncodeSubscribe(filter, qos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, protocol.TypeSubscribe, seq, p)
+}
+
+func (f *fakeSub) unsubscribe(t *testing.T, seq uint16, filter string) {
+	t.Helper()
+	p, err := protocol.EncodeUnsubscribe(filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, protocol.TypeUnsubscribe, seq, p)
+}
+
 func publishRaw(t *testing.T, pub *net.UDPConn, data *net.UDPAddr, seq uint16, qos uint8, id string) {
 	t.Helper()
 	pkt, _ := protocol.EncodeEvent(seq, qos, protocol.Event{Topic: "north/station7/temperature", MessageID: id, Timestamp: 1})
@@ -230,6 +259,10 @@ func TestQoSNegotiationMatrix(t *testing.T) {
 // o excedente sem bloquear os outros subscritores, e os descartes não
 // consomem SeqNum (a numeração do subscritor lento fica contígua).
 func TestFullQueueDropsWithoutBlockingOthersOrBurningSeq(t *testing.T) {
+	oldMax := MaxQueue
+	MaxQueue = 256
+	t.Cleanup(func() { MaxQueue = oldMax })
+
 	ctrl, data := startBroker(t, 60*time.Second)
 	slow := newFakeSub(t, ctrl, "slow", "north/*", 1)
 	fast := newFakeSub(t, ctrl, "fast", "north/*", 1)
@@ -316,6 +349,76 @@ func TestConcurrentEvictFanoutAndShutdown(t *testing.T) {
 		case <-done:
 		case <-time.After(5 * time.Second):
 			t.Fatal("o broker não terminou")
+		}
+	}
+}
+
+
+// filtros sobrepostos entregam UMA só cópia, com o QoS mais forte entre os filtros que correspondem, nunca acima do QoS da publicação.
+func TestOverlappingFiltersDeliverOnceWithMaxQoS(t *testing.T) {
+	ctrl, data := startBroker(t, 30*time.Second)
+	s := newFakeSub(t, ctrl, "overlap", "north/*", 1)
+	s.subscribe(t, 3, "north/station7/*", 2)
+	s.subscribe(t, 4, "north/station7/temperature", 1)
+
+	pub, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	defer pub.Close()
+
+	// 1) pubQoS=2 com 3 filtros sobrepostos (qos 1, 2, 1) -> 1 cópia com qos=2.
+	publishRaw(t, pub, data, 1, 2, "ov-1")
+	expectPubAck(t, pub, 1, "ov-1")
+	h, ev, from, ok := s.next(t, 2*time.Second)
+	if !ok || ev.MessageID != "ov-1" || h.Flags != 2 {
+		t.Fatalf("esperada 1 entrega com qos=2, obteve ok=%v h=%+v ev=%+v", ok, h, ev)
+	}
+	s.ack(t, from, h, ev.MessageID)
+	if _, ev2, _, ok := s.next(t, 300*time.Millisecond); ok {
+		t.Fatalf("filtros sobrepostos geraram cópia extra: %+v", ev2)
+	}
+
+	// 2) pubQoS=1 com os mesmos filtros -> 1 cópia com qos=1 (nunca acima da publicação).
+	publishRaw(t, pub, data, 2, 1, "ov-2")
+	expectPubAck(t, pub, 2, "ov-2")
+	h, ev, from, ok = s.next(t, 2*time.Second)
+	if !ok || ev.MessageID != "ov-2" || h.Flags != 1 {
+		t.Fatalf("esperada 1 entrega com qos=1, obteve ok=%v h=%+v ev=%+v", ok, h, ev)
+	}
+	s.ack(t, from, h, ev.MessageID)
+
+	// 3) Remover o filtro qos=2 -> passa a entregar com qos=1 pelos filtros restantes.
+	s.unsubscribe(t, 5, "north/station7/*")
+	publishRaw(t, pub, data, 3, 2, "ov-3")
+	expectPubAck(t, pub, 3, "ov-3")
+	h, ev, from, ok = s.next(t, 2*time.Second)
+	if !ok || ev.MessageID != "ov-3" || h.Flags != 1 {
+		t.Fatalf("após cancelar filtro qos=2, esperado qos=1, obteve ok=%v h=%+v ev=%+v", ok, h, ev)
+	}
+	s.ack(t, from, h, ev.MessageID)
+}
+
+// A fila dinâmica (MaxQueue=4096) absorve bursts acima de 256 sem perder
+// mensagens quando um subscritor fica temporariamente parado (< evict_after).
+func TestDynamicQueueAbsorbsBurstAbove256(t *testing.T) {
+	ctrl, data := startBroker(t, 30*time.Second)
+	sub := newFakeSub(t, ctrl, "burst", "north/*", 2)
+	pub, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	defer pub.Close()
+
+	const total = 400
+	for i := 0; i < total; i++ {
+		publishRaw(t, pub, data, uint16(i), 2, "b-"+strconv.Itoa(i))
+		time.Sleep(500 * time.Microsecond)
+	}
+
+	got := 0
+	for got < total {
+		h, ev, from, ok := sub.next(t, 2*time.Second)
+		if !ok {
+			t.Fatalf("recebeu apenas %d/%d mensagens do burst", got, total)
+		}
+		sub.ack(t, from, h, ev.MessageID)
+		if h.Seq == uint16(got) {
+			got++
 		}
 	}
 }
