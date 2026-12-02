@@ -12,7 +12,6 @@ tmp/
 # Configurações, capturas e testes locais
 *.conf
 *.pcap
-test_all.sh
 scripts/
 docs/
 
