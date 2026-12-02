@@ -1,0 +1,35 @@
+# Entrega (secção 8.1): apenas /src, /run.sh e /relatorio.pdf
+
+# Artefactos de compilação, execução e entrega
+bin/
+*.log
+*.zip
+*.out
+*.test
+tmp/
+/tmp/
+
+# Configurações, capturas e testes locais
+*.conf
+*.pcap
+test_all.sh
+scripts/
+docs/
+
+# Ficheiros extra de repositório e auxiliares de LaTeX
+LICENSE
+README.md
+*.aux
+*.bbl
+*.blg
+*.toc
+*.synctex.gz
+*.fdb_latexmk
+*.fls
+
+# Sistema e editores
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
