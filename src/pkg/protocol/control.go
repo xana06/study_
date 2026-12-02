@@ -14,10 +14,11 @@ import (
 //
 // Payloads (Big-Endian):
 //
-//	Hello:       [0]role [1]len(id) id... [2B]porta UDP do cliente (0 p/ publicador)
-//	Resp(Hello): [2B] DATA_PORT do broker (porta UDP do plano de dados)
-//	Subscribe:   [0]qos [1]len(filtro) filtro...
-//	Unsubscribe: [0]len(filtro) filtro...
+//	Hello:            [0]role [1]len(id) id... [2B]porta UDP do cliente/broker (0 p/ publicador)
+//	Resp(Hello cli):  [2B] DATA_PORT do broker (porta UDP do plano de dados)
+//	Resp(Hello peer): [2B] DATA_PORT do broker | [1B]len(id) id...
+//	Subscribe:        [0]qos [1]len(filtro) filtro...
+//	Unsubscribe:      [0]len(filtro) filtro...
 const (
 	TypeHello       uint8 = 0x01
 	TypeSubscribe   uint8 = 0x04
@@ -28,6 +29,7 @@ const (
 const (
 	RolePublisher  uint8 = 1
 	RoleSubscriber uint8 = 2
+	RoleBroker     uint8 = 3
 )
 
 type Hello struct {
@@ -36,8 +38,12 @@ type Hello struct {
 	UDPPort uint16
 }
 
+func validRole(r uint8) bool {
+	return r == RolePublisher || r == RoleSubscriber || r == RoleBroker
+}
+
 func EncodeHello(h Hello) ([]byte, error) {
-	if h.Role != RolePublisher && h.Role != RoleSubscriber {
+	if !validRole(h.Role) {
 		return nil, errors.New("protocol: papel inválido")
 	}
 	if h.ID == "" || len(h.ID) > 255 {
@@ -54,7 +60,7 @@ func DecodeHello(p []byte) (Hello, error) {
 	}
 	l := int(p[1])
 	h := Hello{Role: p[0], ID: string(p[2 : 2+l]), UDPPort: binary.BigEndian.Uint16(p[2+l:])}
-	if h.Role != RolePublisher && h.Role != RoleSubscriber {
+	if !validRole(h.Role) {
 		return Hello{}, errors.New("protocol: papel inválido")
 	}
 	return h, nil
@@ -67,6 +73,24 @@ func DecodeDataPort(p []byte) (uint16, error) {
 		return 0, errors.New("protocol: resposta malformada")
 	}
 	return binary.BigEndian.Uint16(p), nil
+}
+
+// EncodeBrokerResp codifica a resposta ao Hello de um broker vizinho:
+// DATA_PORT (2B) + len(id) (1B) + id.
+func EncodeBrokerResp(port uint16, id string) ([]byte, error) {
+	if id == "" || len(id) > 255 {
+		return nil, errors.New("protocol: id inválido")
+	}
+	b := binary.BigEndian.AppendUint16(nil, port)
+	b = append(b, byte(len(id)))
+	return append(b, id...), nil
+}
+
+func DecodeBrokerResp(p []byte) (uint16, string, error) {
+	if len(p) < 3 || p[2] == 0 || len(p) != 3+int(p[2]) {
+		return 0, "", errors.New("protocol: resposta de broker malformada")
+	}
+	return binary.BigEndian.Uint16(p[:2]), string(p[3:]), nil
 }
 
 func EncodeSubscribe(filter string, qos uint8) ([]byte, error) {

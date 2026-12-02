@@ -271,17 +271,15 @@ func TestFullQueueDropsWithoutBlockingOthersOrBurningSeq(t *testing.T) {
 
 	gotFast := make(chan int, 1)
 	go func() {
-		n := 0
+		seen := make(map[uint16]bool, 300)
 		for {
 			h, ev, from, ok := fast.next(t, 1500*time.Millisecond)
 			if !ok {
-				gotFast <- n
+				gotFast <- len(seen)
 				return
 			}
 			fast.ack(t, from, h, ev.MessageID)
-			if h.Seq == uint16(n) {
-				n++
-			}
+			seen[h.Seq] = true
 		}
 	}()
 	for i := 0; i < 300; i++ {
@@ -292,23 +290,25 @@ func TestFullQueueDropsWithoutBlockingOthersOrBurningSeq(t *testing.T) {
 		t.Fatalf("o subscritor rápido devia receber 300 em ordem, recebeu %d (bloqueado pelo lento?)", n)
 	}
 
-	// O lento descongela: 1 em trânsito + 256 na fila = 257, com SeqNum 0..256 contíguos.
-	n := 0
+	// O lento descongela: WindowSize em trânsito + MaxQueue na fila = 272,
+	// com SeqNum 0..271 contíguos (sem buracos dos pacotes descartados).
+	wantTotal := WindowSize + MaxQueue
+	seen := make(map[uint16]bool, wantTotal)
 	for {
 		h, ev, from, ok := slow.next(t, 1500*time.Millisecond)
 		if !ok {
 			break
 		}
-		if h.Seq != uint16(n) && h.Seq != uint16(n-1) { // n-1: retransmissão da que está em trânsito
-			t.Fatalf("SeqNum não contíguo: obteve %d, esperado %d", h.Seq, n)
-		}
-		if h.Seq == uint16(n) {
-			n++
-		}
+		seen[h.Seq] = true
 		slow.ack(t, from, h, ev.MessageID)
 	}
-	if n != 257 {
-		t.Fatalf("o lento devia receber 257 (1+256), recebeu %d", n)
+	if len(seen) != wantTotal {
+		t.Fatalf("o lento devia receber %d (%d+%d), recebeu %d", wantTotal, WindowSize, MaxQueue, len(seen))
+	}
+	for i := 0; i < wantTotal; i++ {
+		if !seen[uint16(i)] {
+			t.Fatalf("SeqNum não contíguo: falta %d", i)
+		}
 	}
 }
 
@@ -410,15 +410,77 @@ func TestDynamicQueueAbsorbsBurstAbove256(t *testing.T) {
 		time.Sleep(500 * time.Microsecond)
 	}
 
-	got := 0
-	for got < total {
+	seen := make(map[uint16]bool, total)
+	for len(seen) < total {
 		h, ev, from, ok := sub.next(t, 2*time.Second)
 		if !ok {
-			t.Fatalf("recebeu apenas %d/%d mensagens do burst", got, total)
+			t.Fatalf("recebeu apenas %d/%d mensagens do burst", len(seen), total)
 		}
 		sub.ack(t, from, h, ev.MessageID)
-		if h.Seq == uint16(got) {
-			got++
+		seen[h.Seq] = true
+	}
+}
+
+
+// Selective Repeat (W=16): envia múltiplos pacotes sem esperar ACK, continua a
+// fluir quando 1 pacote se perde e retransmite APENAS o pacote perdido.
+func TestSelectiveRepeatWindowAndRetransmit(t *testing.T) {
+	ctrl, data := startBroker(t, 30*time.Second)
+	sub := newFakeSub(t, ctrl, "sr", "north/*", 2)
+	pub, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	defer pub.Close()
+
+	// 1) Publica 10 eventos seguidos: todos devem chegar imediatamente (pipelining).
+	for i := 0; i < 10; i++ {
+		publishRaw(t, pub, data, uint16(i), 2, "sr-"+strconv.Itoa(i))
+	}
+
+	var lostFrom *net.UDPAddr
+	var lostHeader protocol.Header
+	var lostID string
+
+	received := map[uint16]bool{}
+	for len(received) < 10 {
+		h, ev, from, ok := sub.next(t, 500*time.Millisecond)
+		if !ok {
+			t.Fatalf("pipelining falhou: só chegaram %d/10 pacotes antes de qualquer ACK", len(received))
 		}
+		received[h.Seq] = true
+		if h.Seq == 3 {
+			// Simula perda do pacote 3 (não envia ACK).
+			lostFrom, lostHeader, lostID = from, h, ev.MessageID
+			continue
+		}
+		sub.ack(t, from, h, ev.MessageID)
+	}
+
+	// 2) Publica mais 10 eventos enquanto seq=3 continua sem ACK (sem head-of-line blocking).
+	for i := 10; i < 20; i++ {
+		publishRaw(t, pub, data, uint16(i), 2, "sr-"+strconv.Itoa(i))
+	}
+
+	retransmitted := map[uint16]int{}
+	for len(received) < 20 || retransmitted[3] == 0 {
+		h, ev, from, ok := sub.next(t, 2*time.Second)
+		if !ok {
+			t.Fatalf("esperava pacotes 10..19 e retransmissão de seq=3 (recebidos=%d, retx3=%d)", len(received), retransmitted[3])
+		}
+		if received[h.Seq] {
+			retransmitted[h.Seq]++
+			if h.Seq != 3 {
+				t.Fatalf("retransmissão indevida de seq=%d (Go-Back-N em vez de Selective Repeat)", h.Seq)
+			}
+			if h.Seq == 3 {
+				sub.ack(t, lostFrom, lostHeader, lostID)
+			}
+			continue
+		}
+		received[h.Seq] = true
+		sub.ack(t, from, h, ev.MessageID)
+	}
+
+	// 3) Depois de confirmar seq=3, não devem chegar mais retransmissões.
+	if h, _, _, ok := sub.next(t, 400*time.Millisecond); ok {
+		t.Fatalf("chegou pacote inesperado após todos confirmados: seq=%d", h.Seq)
 	}
 }

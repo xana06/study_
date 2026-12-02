@@ -17,6 +17,7 @@ import (
 )
 
 type Server struct {
+	id    string
 	cfg   *config.Config
 	state *State
 	udp   *net.UDPConn
@@ -50,7 +51,7 @@ func Run(ctx context.Context, id string, cfg *config.Config) error {
 	}
 	defer udp.Close()
 
-	s := &Server{cfg: cfg, state: NewState(), udp: udp}
+	s := &Server{id: id, cfg: cfg, state: NewState(), udp: udp}
 
 	// Shutdown gracioso: fechar os sockets desbloqueia Accept/ReadFromUDP.
 	go func() {
@@ -61,6 +62,12 @@ func Run(ctx context.Context, id string, cfg *config.Config) error {
 
 	s.wg.Add(1)
 	go s.udpLoop()
+
+	// Ligações SubControl aos brokers vizinhos configurados (chave peer).
+	for _, peerAddr := range cfg.Peers {
+		s.wg.Add(1)
+		go s.peerDialLoop(ctx, peerAddr)
+	}
 
 	// Loop de accept: uma goroutine por cliente de controlo.
 	for {
@@ -122,7 +129,7 @@ func (s *Server) udpLoop() {
 			s.warn("ACK para %s: %v", from, err)
 		}
 		if s.state.FirstEvent(h.Seq, ev.MessageID) {
-			s.forward(pkt, ev, h.Flags)
+			s.forward(pkt, ev, h.Flags, s.state.PeerByAddr(from))
 		}
 	}
 }

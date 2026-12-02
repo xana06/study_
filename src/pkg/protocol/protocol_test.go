@@ -60,3 +60,22 @@ func TestDecodeRejectsInvalidQoS(t *testing.T) {
 		t.Fatal("qos 0 devia ser rejeitado")
 	}
 }
+
+func TestBrokerHelloAndResp(t *testing.T) {
+	p, err := EncodeHello(Hello{Role: RoleBroker, ID: "broker1", UDPPort: 7311})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := DecodeHello(p)
+	if err != nil || h.Role != RoleBroker || h.ID != "broker1" || h.UDPPort != 7311 {
+		t.Fatalf("Hello de broker incorreto: %+v %v", h, err)
+	}
+	r, err := EncodeBrokerResp(7321, "broker2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, id, err := DecodeBrokerResp(r)
+	if err != nil || port != 7321 || id != "broker2" {
+		t.Fatalf("Resp de broker incorreta: port=%d id=%q err=%v", port, id, err)
+	}
+}
