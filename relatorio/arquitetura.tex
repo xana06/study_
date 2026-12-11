@@ -1,0 +1,473 @@
+% Relatório Técnico — TP2 de Comunicações por Computador (LNCS)
+% Grupo: PL7-G04
+\RequirePackage{amsmath}
+\documentclass[runningheads]{llncs}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[portuguese]{babel}
+\usepackage[expansion=false]{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{ragged2e}
+\usepackage{placeins}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{hyperref}
+\pdfstringdefDisableCommands{\def\\{ }}
+
+\emergencystretch=3em
+\tolerance=1500
+
+\begin{document}
+
+\title{Sistema de Publicação/Subscrição Distribuído sobre TCP e UDP\\
+\large Trabalho Prático 2 --- Comunicações por Computador}
+
+\titlerunning{Sistema Pub/Sub Distribuído (TP2 --- CC)}
+
+\author{Grupo PL7-G04}
+\institute{Departamento de Informática, Universidade do Minho\\
+Braga, Portugal}
+
+\maketitle
+
+\begin{abstract}
+Este relatório apresenta a arquitetura, a especificação protocolar e a implementação em Go de um sistema distribuído de publicação/subscrição (\emph{publish/subscribe}) para monitorização ambiental. O sistema separa o plano de controlo (\textbf{SubControl}, sobre TCP) do plano de dados (\textbf{EventCast}, sobre UDP), construindo fiabilidade aplicacional salto-a-salto com janela deslizante \emph{Selective Repeat} ($W=64$), estimativa adaptativa do temporizador de retransmissão segundo Jacobson/Karels com algoritmo de Karn completo e retransmissão rápida (\emph{fast retransmit}). O broker realiza correspondência hierárquica em $O(1)$ com garantia de cópia única, suporta semânticas distintas de entrega (\texttt{G1} \emph{at-least-once} e \texttt{G2} \emph{exactly-once}), isola consumidores lentos ou suspensos e estende ambos os protocolos a redes multi-broker mediante propagação dinâmica de subscrições e \emph{split horizon}.
+
+\keywords{Publicação/Subscrição \and Fiabilidade sobre UDP \and Selective Repeat \and RTO Adaptativo \and Split Horizon \and Go.}
+\end{abstract}
+
+% ============================================================================
+\section{Introdução}
+\label{sec:intro}
+
+A vigilância ambiental distribuída assenta num padrão de comunicação desacoplado: sensores disseminam leituras periódicas (temperatura, humidade) e alertas críticos sem conhecerem os seus destinatários, enquanto múltiplos centros de operação subscrevem dinamicamente os subconjuntos de tópicos relevantes para a sua missão. Numa rede sujeita a perdas de pacotes, variação de atraso e suspensão temporária de processos, o desafio central consiste em conciliar eficiência no encaminhamento com garantias de entrega diferenciadas --- aceitando duplicados em leituras periódicas (\texttt{G1}, \emph{at-least-once}), mas impedindo-os estritamente em alertas críticos (\texttt{G2}, \emph{exactly-once}).
+
+O sistema concebido responde a estes requisitos através de um único executável em Go, lançado por \texttt{run.sh} nos papéis de \emph{publicador}, \emph{broker} ou \emph{subscritor}. Toda a arquitetura deriva de três eixos técnicos interligados: (i)~separação explícita entre o plano de controlo sobre TCP (\textbf{SubControl}) e o plano de dados sobre UDP (\textbf{EventCast}); (ii)~gestão de estado estritamente independente por destino no broker, evitando que a degradação de um recetor contamine o fluxo dos restantes; e (iii)~extensão homogénea dos mesmos dois protocolos à interligação entre brokers, tratando cada vizinho como um próximo salto numa tabela de encaminhamento por prefixos.
+
+% ============================================================================
+\section{Arquitetura}
+\label{sec:arquitetura}
+
+O sistema é um único executável, lançado por \texttt{run.sh} com um de três papéis:
+\emph{publisher}, \emph{broker} ou \emph{subscriber}. Cada papel é um processo independente.
+Nas três primeiras fases corre um só broker; na quarta, os brokers vizinhos estabelecem
+sessão entre si com os mesmos dois protocolos, como se fossem clientes com \texttt{Role=broker}.
+
+Os processos comunicam por dois protocolos (Fig.~\ref{fig:arq}). O \textbf{SubControl}, sobre TCP,
+é o plano de controlo: estabelecimento de sessão, identificação, negociação da porta de dados,
+subscrição dinâmica e terminação ordenada. O \textbf{EventCast}, sobre UDP, é o plano de dados:
+transporta as publicações e as entregas, com a fiabilidade implementada ao nível aplicacional.
+A sessão SubControl é sempre estabelecida antes de qualquer datagrama EventCast: é através dela
+que o publicador descobre a porta UDP de dados (\texttt{DATA\_PORT}) do broker e que o broker
+regista o endereço IP (extraído da ligação TCP) e a porta UDP de destino de cada subscritor ou
+broker vizinho.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[
+  >=Stealth,
+  box/.style={draw, rounded corners=2pt, align=left, font=\scriptsize,
+              inner sep=4pt, text width=3.0cm},
+  lbl/.style={font=\scriptsize\bfseries, inner sep=2pt}]
+\node[box] (pub) {\textbf{Publicador}\\[2pt]
+  \texttt{sessionID} (8 hex)\\
+  contador $k$\\
+  \texttt{message\_id} =\\
+  \texttt{id-sessao-k}\\
+  \texttt{tracker}: pendentes\\
+  por (\texttt{Seq}, \texttt{id})\\
+  RTO adaptativo (Karn)};
+\node[box, right=1.0cm of pub] (bro) {\textbf{Broker}\\[2pt]
+  índice $O(1)$:\\
+  filtro $\to$ destinos, \texttt{qos}\\
+  \texttt{seen}: anel 20\,000\\
+  por destino: fila\\
+  ($\le 65\,536$)\\
+  \texttt{sender} SR ($W=64$)\\
+  RTO adaptativo\\
+  \texttt{evict\_after}};
+\node[box, right=1.0cm of bro] (sub) {\textbf{Subscritor}\\[2pt]
+  \texttt{filterSet}:\\
+  filtros locais ativos\\
+  \emph{commit-before-ACK}\\
+  G2: histórico circular\\
+  de 10\,000 \texttt{message\_id}};
+
+\draw[<->] ([yshift=10pt]pub.east) -- node[above, lbl]{TCP} ([yshift=10pt]bro.west);
+\draw[<->, dashed] ([yshift=-10pt]pub.east) -- node[below, lbl]{UDP} ([yshift=-10pt]bro.west);
+\draw[<->] ([yshift=10pt]bro.east) -- node[above, lbl]{TCP} ([yshift=10pt]sub.west);
+\draw[<->, dashed] ([yshift=-10pt]bro.east) -- node[below, lbl]{UDP} ([yshift=-10pt]sub.west);
+\end{tikzpicture}
+\caption{Processos, estado que cada um mantém e ligações entre eles: SubControl sobre TCP (linha contínua) e EventCast sobre UDP (linha tracejada).}
+\label{fig:arq}
+\end{figure}
+
+Esta separação reflete também a forma como o sistema operativo desmultiplexa tráfego de transporte. No plano de controlo, o TCP cria um \emph{socket} dedicado por quádruplo $(\text{IP}_{\text{orig}},\allowbreak \text{porto}_{\text{orig}},\allowbreak \text{IP}_{\text{dest}},\allowbreak \text{porto}_{\text{dest}})$, o que permite ao broker associar uma goroutine isolada (\texttt{handleConn}) a cada cliente ou vizinho. No plano de dados, pelo contrário, o broker recebe todo o tráfego EventCast num único \emph{socket} UDP ligado à \texttt{data\_port}, desmultiplexando confirmações (\texttt{TypeAck}) e eventos vindos de vizinhos em $O(1)$ através do par $(\text{IP}, \text{porto})$ de origem normalizado em \texttt{netip.AddrPort}.
+
+A Tabela~\ref{tab:estado} resume o estado de cada processo; o do broker é mantido \emph{por destino}.
+
+\begin{table}[!htbp]
+\caption{Estado mantido por cada processo.}
+\label{tab:estado}
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l>{\RaggedRight\arraybackslash}X@{}}
+\toprule
+\textbf{Processo} & \textbf{Estado} \\
+\midrule
+Publicador & Identificador de sessão aleatório (\texttt{sessionID}, 8 dígitos hexadecimais) e contador atómico $k$ que produzem \texttt{message\_id} único por execução; \texttt{tracker} UDP com mapa de pendentes indexado por (\texttt{Seq}, \texttt{message\_id}) e estimador adaptativo de RTT\slash RTO. \\
+Broker & Tabela de destinos ativos (subscritores e \emph{peers}, indexados por \texttt{netip.AddrPort} e \texttt{peerID}); índice invertido de três níveis (filtro $\to$ destinos e \texttt{qos}); histórico circular limitado (\texttt{seen}, 20\,000 chaves sob mutex dedicado \texttt{seenMu}); contadores por vizinho (\texttt{peerStats}); por destino, fila FIFO dinâmica ($\le 65\,536$), emissor Selective Repeat ($W=64$), \texttt{Seq} próprio, estimador RTT\slash RTO e instante do último progresso (\texttt{evict\_after}). \\
+Subscritor & Conjunto concorrente de filtros locais ativos (\texttt{filterSet}); em G2, histórico circular de 10\,000 \texttt{message\_id} já registados em disco. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Decisões de desenho}
+
+A Tabela~\ref{tab:decisoes} lista as decisões de arquitetura; formatos e temporizadores são detalhados nas secções seguintes.
+
+{\small
+\begin{longtable}{@{} >{\RaggedRight\arraybackslash}p{3.0cm} >{\RaggedRight\arraybackslash}p{8.7cm} @{}}
+\caption{Decisões de arquitetura e justificação.}\label{tab:decisoes}\\
+\toprule
+\textbf{Decisão} & \textbf{Justificação} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Decisão} & \textbf{Justificação} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+Dois planos, TCP e UDP &
+O controlo é raro e não pode falhar em silêncio, pelo que delega na fiabilidade e ordenação do TCP. O plano de dados opera sobre UDP para implementar fiabilidade salto-a-salto, controlo de janela e semântica G1\slash G2 na camada aplicacional. \\
+\addlinespace
+Delimitação por prefixo de comprimento (2 bytes) &
+Porque o TCP entrega uma \emph{stream} contínua sujeita a fragmentação e coalescência, o comprimento explícito no cabeçalho suporta conteúdo binário opaco e permite ler cada trama com exatamente duas operações \texttt{io.ReadFull}. Uma codificação de comprimento variável (como no MQTT) pouparia 1 byte em mensagens raras à custa de maior complexidade no \emph{parsing}, pelo que foi preterida. \\
+\addlinespace
+Cabeçalho binário comum de 8 bytes &
+\texttt{Type}, \texttt{Flags}, \texttt{Seq}, \texttt{PayloadLen}, \texttt{Magic} (\texttt{0x54}) e \texttt{Reserved}, iguais nos dois protocolos e codificados em Big-Endian: um único \emph{parser}, validação imediata de truncagem e rejeição de \emph{payloads} acima de \texttt{MaxPayload} (2\,048 bytes). \\
+\addlinespace
+Dois identificadores com âmbitos diferentes &
+\texttt{Seq} (16 bits, por salto, aritmética modular via \texttt{SeqDiff}) associa cada \texttt{ACK} à transmissão local. \texttt{message\_id} (\emph{string} \texttt{<id>-<sessão>-<k>}) identifica a publicação de ponta a ponta e viaja inalterado entre brokers; o prefixo aleatório de 32 bits (\texttt{crypto/rand}) evita colisões nos históricos de desduplicação caso um publicador reinicie com o mesmo \texttt{--id}. \\
+\addlinespace
+Tópico por extenso em cada \texttt{EventData} &
+Cada datagrama é autónomo, dispensando tabelas de mapeamento tópico$\leftrightarrow$inteiro partilhadas entre TCP e UDP e simplificando o reencaminhamento entre brokers. O custo (20 a 30 bytes) é marginal às taxas de publicação usadas. \\
+\addlinespace
+Estado de entrega independente por destino &
+Cada subscritor ou \emph{peer} tem fila FIFO e goroutine \texttt{sender} próprias (Tabela~\ref{tab:estado}): um destino lento ou suspenso (\texttt{SIGSTOP}) não atrasa os restantes e a expulsão por \texttt{evict\_after} aplica-se isoladamente. \\
+\addlinespace
+Selective Repeat ($W=64$), RTO adaptativo e \emph{fast retransmit} &
+Evita a baixa utilização do \emph{stop-and-wait} e o desperdício do \emph{Go-Back-N}, sem bloqueio \emph{head-of-line}; RTO adaptativo e \emph{fast retransmit} adaptam-se à latência real (Secção~\ref{sec:fiabilidade}). \\
+\addlinespace
+Desduplicação por salto no broker e corte de ciclos &
+O broker confirma sempre o datagrama recebido e consulta \texttt{FirstEvent} antes do \emph{fan-out}, impedindo que um ACK perdido entre publicador e broker reinjete a publicação em todos os destinos. Em tráfego local usa a chave \texttt{(Seq, message\_id)} (registando também o \texttt{message\_id}); em tráfego vindo de \emph{peers}, usa apenas o \texttt{message\_id}, cortando ciclos de dados mesmo em topologias redundantes. \\
+\addlinespace
+Cópia única decidida no broker em $O(1)$ &
+Com tópicos de três níveis fixos e três formas válidas de filtro, um índice invertido (\texttt{a/}, \texttt{a/b/}, \texttt{a/b/c}) resolve cada publicação com exatamente três consultas \emph{hash} por \emph{slicing} de \emph{string} (zero alocações no \emph{heap}). Segue um único datagrama por destino, poupando rede, com o maior \texttt{qos} dos filtros correspondentes limitado ao \texttt{qos} da publicação. \\
+\addlinespace
+G1, G2 e \emph{commit-before-ACK} no recetor &
+O subscritor escreve no ficheiro de registo (chamada \texttt{write(2)} direta, sem \emph{buffer} de utilizador) antes de emitir o \texttt{ACK}; se a escrita falhar, omite o \texttt{ACK} para induzir retransmissão. Em G2 consulta o histórico circular de 10\,000 \texttt{message\_id} antes de registar; em G1 regista cada chegada válida. A diferença entre garantias reside exatamente nessa consulta. \\
+\addlinespace
+Filtragem de cancelamentos nos dois extremos &
+Após um \texttt{UNSUBSCRIBE}, o broker suprime entregas pendentes (envio, \emph{fast retransmit} e \emph{timeout}); o subscritor confirma sem registar os datagramas já em voo, libertando a janela do broker. \\
+\addlinespace
+Limpeza única idempotente na sessão &
+Qualquer terminação (\texttt{TypeBye}, EOF, erro de trama ou expulsão) invoca \texttt{State.Remove}, operação idempotente que retira o destino das tabelas, propaga cancelamentos aos \emph{peers}, encerra o \texttt{sender} e fecha o TCP. \\
+\addlinespace
+Propagação exata + \emph{split horizon} (sem \emph{route summarization}) &
+Na topologia em linha de 3 brokers, propagar filtros exatos com \emph{split horizon} no controlo e nos dados converge sem ciclos e assegura zero tráfego de dados desnecessário. Agregar filtros (\emph{route summarization}, ex.: resumir estações em \texttt{north/*}) pouparia poucas tramas TCP mas injetaria falsos positivos UDP nas ligações entre brokers. \\
+\end{longtable}
+}
+
+% ============================================================================
+\section{Especificação dos Protocolos}
+\label{sec:protocolos}
+
+Ambos os protocolos partilham o mesmo cabeçalho binário fixo de 8 bytes em \emph{network byte order} (Big-Endian), construído e interpretado byte a byte com \texttt{encoding/binary}, sem qualquer biblioteca externa de serialização. A Tabela~\ref{tab:header} especifica cada campo do cabeçalho e a Tabela~\ref{tab:tipos} discrimina os sete tipos de mensagem definidos nos dois planos.
+
+\begin{table}[!htbp]
+\caption{Estrutura do cabeçalho binário comum (8 bytes, Big-Endian).}
+\label{tab:header}
+\centering
+\small
+\renewcommand{\arraystretch}{1.12}
+\begin{tabularx}{\textwidth}{@{}lll>{\RaggedRight\arraybackslash}X@{}}
+\toprule
+\textbf{Offset} & \textbf{Campo} & \textbf{Tamanho} & \textbf{Semântica} \\
+\midrule
+0 & \texttt{Type} & 1 byte & Identifica a mensagem (\texttt{0x01} a \texttt{0x07}). \\
+1 & \texttt{Flags} & 1 byte & Em \texttt{TypeResp}: \texttt{0x00} (OK) ou \texttt{0x01} (Erro). Em \texttt{TypeEventData}: QoS efetivo do salto (\texttt{1} ou \texttt{2}). \\
+2--3 & \texttt{Seq} & 2 bytes & Número de sequência (\texttt{uint16}), com âmbito restrito ao salto atual no EventCast. \\
+4--5 & \texttt{PayloadLen} & 2 bytes & Comprimento exato do \emph{payload} em bytes ($\le 2\,048$). \\
+6 & \texttt{Magic} & 1 byte & Constante fixa \texttt{0x54} para deteção imediata de dessincronização ou tráfego estranho. \\
+7 & \texttt{Reserved} & 1 byte & Reservado para extensões futuras (\texttt{0x00}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[!htbp]
+\caption{Tipos de mensagem de SubControl (TCP) e EventCast (UDP).}
+\label{tab:tipos}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.12}
+\begin{tabularx}{\textwidth}{@{}lll>{\RaggedRight\arraybackslash}X@{}}
+\toprule
+\textbf{Código} & \textbf{Nome} & \textbf{Plano} & \textbf{Formato do \emph{Payload} (Big-Endian)} \\
+\midrule
+\texttt{0x01} & \texttt{TypeHello} & TCP & \texttt{[1B role] [1B len(id)] [id] [2B udp\_port]} \\
+\texttt{0x02} & \texttt{TypeResp} & TCP & Cliente: \texttt{[2B data\_port]}; Peer: \texttt{[2B data\_port] [1B len(id)] [id]}; restantes: vazio \\
+\texttt{0x03} & \texttt{TypeEventData} & UDP & \texttt{[1B len(top)] [top] [1B len(mid)] [mid] [8B float64] [8B int64]} \\
+\texttt{0x04} & \texttt{TypeSubscribe} & TCP & \texttt{[1B qos] [1B len(filtro)] [filtro]} \\
+\texttt{0x05} & \texttt{TypeUnsubscribe} & TCP & \texttt{[1B len(filtro)] [filtro]} \\
+\texttt{0x06} & \texttt{TypeAck} & UDP & \texttt{[1B len(mid)] [mid]} (ecoa o \texttt{Seq} do salto no cabeçalho) \\
+\texttt{0x07} & \texttt{TypeBye} & TCP & Vazio (terminação ordenada da sessão) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Plano de Controlo (SubControl --- TCP)}
+
+Porque o TCP não preserva fronteiras de mensagem, a função \texttt{ReadFrame} implementa delimitação explícita sobre a \emph{stream} de bytes: lê primeiro o byte inicial, completa os restantes 7 bytes do cabeçalho via \texttt{io.ReadFull}, valida \texttt{Magic == 0x54} e \texttt{PayloadLen <= 2048} e efetua uma leitura exata de \texttt{PayloadLen} bytes. Este esquema trata de forma transparente tanto tramas fragmentadas em vários segmentos TCP como múltiplas tramas coalescidas num único segmento; cabeçalhos truncados (\texttt{EOF} ou expiração de \texttt{IOTimeout}), \texttt{Magic} inválido ou \texttt{PayloadLen} excedido encerram de imediato a ligação TCP.
+
+A gestão de \emph{deadlines} no TCP segue uma política em dois tempos. No arranque da ligação, exige-se que o \texttt{TypeHello} chegue em 5\,s (\texttt{IOTimeout}), evitando que ligações inativas consumam descritores. Uma vez autenticada a sessão, a leitura do primeiro byte de cada nova trama decorre sem \emph{deadline} (permitindo sessões silenciosas durante toda a execução e preservando a sessão após \texttt{SIGSTOP}\slash\texttt{SIGCONT}); contudo, assim que o primeiro byte entra, impõe-se o limite de 5\,s para os restantes bytes da trama, impedindo bloqueios parciais.
+
+No arranque, publicadores (\texttt{Role=1}), subscritores (\texttt{Role=2}) e brokers vizinhos (\texttt{Role=3}) abrem previamente o seu \emph{socket} UDP e anunciam a porta no \texttt{TypeHello}, recebendo a \texttt{DATA\_PORT} do broker no \texttt{TypeResp} (acompanhada pelo identificador do broker no caso de \emph{peers}). Os filtros enviados em \texttt{TypeSubscribe} e \texttt{TypeUnsubscribe} são validados estritamente em \texttt{ValidFilter} quanto à hierarquia de três níveis e ao limite máximo de 255 bytes imposto pelo campo de comprimento de 1 byte; pedidos inválidos recebem \texttt{TypeResp} com \texttt{FlagErr} sem derrubar a sessão. No encerramento normal (após \texttt{drain} no publicador ou \texttt{duration} no subscritor), o cliente envia \texttt{TypeBye} e aguarda a confirmação ordenada antes de fechar o \emph{socket} TCP.
+
+\subsection{Plano de Dados (EventCast --- UDP)}
+
+No plano de dados, cada \texttt{TypeEventData} transporta o tópico, o \texttt{message\_id}, o valor sintético da leitura (\texttt{float64}, 8 bytes) e o instante de emissão em tempo Unix em milissegundos (\texttt{int64}, 8 bytes). Porque o UDP preserva as fronteiras de cada datagrama, \texttt{DecodeDatagram} exige correspondência exata entre o tamanho recebido e $\texttt{HeaderLen} + \texttt{PayloadLen}$, descartando com aviso no \texttt{stderr} qualquer datagrama com cabeçalho truncado, \texttt{Magic} incorreto, \emph{payload} malformado ou \texttt{Flags} fora de $\{1, 2\}$. Embora a especificação preveja o estabelecimento prévio de SubControl por todos os clientes, o \texttt{udpLoop} do broker não mantém estado de sessão por publicador: processa qualquer \texttt{TypeEventData} válido e devolve imediatamente o \texttt{TypeAck} para o endereço de origem, mantendo o caminho de receção leve e desacoplado. A identificação por endereço $(\text{IP}, \text{porto})$ em \texttt{State.byAddr} é reservada para encaminhar \texttt{TypeAck} ao \texttt{sender} respetivo e reconhecer eventos oriundos de brokers vizinhos (\texttt{PeerByAddr}).
+
+Ao reencaminhar uma publicação aceite por \texttt{FirstEvent}, o broker nunca altera o \emph{payload} nem o \texttt{message\_id}. Para cada destino retornado por \texttt{State.Match}, a goroutine \texttt{sender} invoca \texttt{RewriteEvent}, que gera uma cópia do datagrama substituindo apenas dois campos do cabeçalho: \texttt{Flags} recebe o QoS efetivo $\min(\text{pubQoS},\allowbreak \text{subQoS})$ e \texttt{Seq} recebe o número de sequência independente daquele salto. A entrega não impõe reordenação na chegada: preservar ordem sob perda obrigaria a reter pacotes sucessores num \emph{buffer} de receção, introduzindo latência adicional sem benefício para semânticas G1 ou G2.
+
+% ============================================================================
+\section{Fiabilidade, Controlo de Fluxo e Temporizadores}
+\label{sec:fiabilidade}
+
+A fiabilidade sobre UDP constrói-se salto-a-salto nos dois segmentos da comunicação: \emph{pipelining} com temporizador individual por pacote no publicador e \emph{Selective Repeat} estrito por destino no broker. A Tabela~\ref{tab:timers} reúne os temporizadores e limites de estado adotados.
+
+\begin{table}[!htbp]
+\caption{Temporizadores e parâmetros de fiabilidade do sistema.}
+\label{tab:timers}
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.1}
+\begin{tabularx}{\textwidth}{@{} >{\RaggedRight\arraybackslash}p{2.85cm} >{\RaggedRight\arraybackslash}p{1.7cm} >{\RaggedRight\arraybackslash}X @{}}
+\toprule
+\textbf{Parâmetro} & \textbf{Valor} & \textbf{Função e ação ao expirar} \\
+\midrule
+\texttt{WindowSize} ($W$) & 64 pacotes & Janela deslizante estrita $[\mathrm{sendBase}, \mathrm{sendBase}+W)$ por destino. \\
+\texttt{MaxQueue} & 65\,536 & Teto da fila FIFO por destino; ao encher, descarta o excedente para esse destino e avisa no \texttt{stderr}. \\
+\texttt{RTOInitial} & 200\,ms & RTO inicial antes da 1.\textordmasculine{} amostra de RTT; ao expirar, retransmite só o pacote expirado. \\
+\texttt{rtoMin}\slash\texttt{RTOMax} & 20\,ms\slash 2\,s & Limites do RTO adaptativo; em \emph{timeout}, duplica \texttt{rto} e \texttt{baseRTO} até 2\,s (Karn). \\
+\emph{Fast retransmit} & 3 ACKs & Retransmissão imediata do pacote em falta ao confirmar 3 sucessores (sem dobrar \texttt{rto}). \\
+\texttt{IOTimeout} & 5\,s & Limite no \texttt{TypeHello} e em leituras\slash escritas TCP iniciadas; ao expirar, fecha a ligação TCP. \\
+\texttt{DialRetryInterval}\newline \texttt{DialRetryMax} & 50\,ms\newline 10\,s & Repete ligação TCP enquanto o broker arranca; ao esgotar 10\,s, o cliente termina com erro. \\
+\texttt{evict\_after} & Config. & Tempo máximo sem ACK com pacotes em voo; ao expirar, remove o destino, descarta a fila e fecha o TCP. \\
+\texttt{duration} & Config. & Duração de broker\slash subscritor; ao expirar, encerra graciosamente (\texttt{TypeBye} no subscritor). \\
+\texttt{start\_after} & Config. & Espera no publicador após \texttt{TypeHello} antes de emitir as publicações. \\
+\texttt{drain} & Config. & Espera máxima após a última publicação; termina antes se tudo for confirmado ou avisa no \texttt{stderr} e envia \texttt{TypeBye}. \\
+\texttt{HistorySize} & 10\,000 IDs & Capacidade do histórico circular G2 no subscritor (20\,000 chaves no broker). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Selective Repeat, RTO Adaptativo e Retransmissão Rápida}
+
+Cada goroutine \texttt{sender} do broker implementa \emph{Selective Repeat} estrito: mantém os pacotes em voo em \texttt{win} e apenas retira novos eventos da fila enquanto $\text{SeqDiff}(\text{sub.seq},\allowbreak \text{sendBase}) < 64$, onde \texttt{sendBase} é o \texttt{Seq} mais antigo em \texttt{win} sob aritmética modular de 16 bits (\texttt{int16(a - b)}).
+
+A janela estrita (i)~satisfaz $W_S + W_R \le 2^{16}$, sem ambiguidade no \emph{wraparound}; (ii)~impede que um pacote perdido fique esquecido atrás de tráfego novo; e (iii)~limita o desfasamento entre um evento e as suas retransmissões a 64 mensagens, pelo que o histórico G2 de 10\,000 entradas nunca esquece um \texttt{message\_id} ainda retransmissível.
+
+O \texttt{sender} do broker e o \texttt{tracker} do publicador calculam dinamicamente o RTO através da média móvel exponencial (EWMA) de Jacobson\slash Karels:
+\begin{equation}
+\text{SRTT} \leftarrow \frac{7}{8}\text{SRTT} + \frac{1}{8}\text{RTT}, \qquad
+\text{RTTVAR} \leftarrow \frac{3}{4}\text{RTTVAR} + \frac{1}{4}|\text{SRTT} - \text{RTT}|,
+\end{equation}
+definindo $\text{baseRTO} = \min(\max(\text{SRTT} + 4\,\text{RTTVAR},\; 20\,\text{ms}),\; 2\,\text{s})$. A estimação incorpora o \textbf{algoritmo de Karn completo}: primeiro, confirmações de pacotes já retransmitidos nunca alimentam o estimador (eliminando a ambiguidade entre a primeira emissão e a retransmissão); segundo, quando ocorre um \emph{timeout}, o \emph{backoff} exponencial ($\text{RTO} \leftarrow \min(2\,\text{RTO}, 2\,\text{s})$) aplica-se tanto ao pacote expirado como a \texttt{baseRTO}. Sem esta segunda regra, um aumento súbito de latência deixaria \texttt{baseRTO} preso em \texttt{rtoMin}: cada pacote expiraria antes do ACK e seria descartado por Karn.
+
+Perante 3 confirmações de pacotes posteriores a um ainda em voo (análogo aos 3 ACKs duplicados do TCP), o \texttt{sender} dispara \emph{fast retransmit} apenas sobre o buraco, marcando-o como retransmitido (Karn) mas sem duplicar o seu \texttt{rto}.
+
+\subsection{Expulsão de Consumidores Inativos e Semântica G1/G2}
+
+O \texttt{sender} atualiza \texttt{lastProgress} quando a janela deixa de estar vazia ou recebe um \texttt{ACK} de um pacote em voo, e programa o seu temporizador para $\min(\text{próximo RTO},\allowbreak\; \text{lastProgress} + \texttt{evict\_after})$. Se um subscritor for suspenso (\texttt{SIGSTOP}) por menos tempo que \texttt{evict\_after}, a fila absorve as publicações (até 65\,536 entradas) e a retransmissão seletiva entrega 100\% dos eventos após \texttt{SIGCONT}. Se exceder \texttt{evict\_after} sem qualquer confirmação, o broker executa \texttt{evictInactive}, chamando \texttt{State.Remove} para descartar a fila, libertar recursos e fechar o TCP.
+
+No lado recetor, garantir \emph{transmissão} exatamente uma vez sobre um canal com perdas é teoricamente impossível (a perda de um ACK obriga sempre o emissor a retransmitir). Assim, a diferença entre G1 e G2 concentra-se na política de registo do subscritor:
+\begin{itemize}
+\item \textbf{\emph{Commit-before-ACK}:} ao validar um datagrama cujo tópico corresponda ao \texttt{filterSet} local, o subscritor escreve primeiro a linha no registo (via \texttt{write(2)} direto em \texttt{*os.File}, que grava de imediato no \emph{page cache} do kernel sobrevivendo a \texttt{SIGKILL}, sem a penalização de latência de \texttt{fsync} por evento) e só depois envia o \texttt{TypeAck}. Em caso de erro de escrita, omite o \texttt{ACK} para que o broker volte a retransmitir.
+\item \textbf{G1 vs.\ G2:} em G1 (\texttt{Flags=1}), toda a chegada válida é registada, refletindo os duplicados reais causados por perdas de ACKs no último salto; em G2 (\texttt{Flags=2}), a consulta prévia ao histórico circular \texttt{seen} (10\,000 IDs) impede segundas escritas, embora o \texttt{TypeAck} seja sempre reenviado para libertar a janela do broker.
+\end{itemize}
+
+% ============================================================================
+\section{Encaminhamento Multi-Broker (Fase 4)}
+\label{sec:multibroker}
+
+Na rede sobreposta (\emph{overlay}) de múltiplos brokers, cada nó conhece apenas os vizinhos declarados na chave \texttt{peer}. Cada filtro de subscrição funciona como um prefixo de encaminhamento e o índice invertido \texttt{byFilter} atua como tabela de rotas onde o próximo salto é um \texttt{*Subscriber} marcado com \texttt{isPeer=true}.
+
+Para cada vizinho configurado, uma goroutine \texttt{peerDialLoop} mantém a ligação TCP persistente (com \emph{backoff} exponencial até 2\,s em caso de falha), fixando explicitamente \texttt{Dialer.LocalAddr} ao endereço IP configurado em \texttt{bind}. Do lado recetor, \texttt{isAllowedPeer} valida o IP literal de origem contra a lista \texttt{peer} (sem depender de DNS), recusando ligações desconhecidas com \texttt{FlagErr}. Como dois vizinhos iniciam sessão em simultâneo, um critério determinístico sobre os identificadores (\texttt{s.id < peerID}) seleciona a ligação preferencial e fecha a redundante de forma atómica em \texttt{RegisterPeer}. Uma vez ativa a sessão, o broker envia um \emph{snapshot} das subscrições vigentes e propaga incrementalmente todas as subscrições e cancelamentos dinâmicos (\texttt{at}) através de uma fila FIFO assíncrona dedicada, evitando impasses (\emph{deadlocks}) de escrita bidirecional sobre TCP.
+
+O encaminhamento baseia-se em \textbf{propagação exata de subscrições com \emph{split horizon}} nos dois planos:
+\begin{itemize}
+\item \emph{Plano de controlo:} \texttt{reconcileFilterLocked} anuncia a cada vizinho $P$ apenas o $\max(\text{qos})$ calculado sobre todas as origens (subscritores locais e restantes vizinhos) \emph{exceto} o próprio $P$. Quando esse máximo cai para zero, envia \texttt{TypeUnsubscribe}, retirando a rota de imediato.
+\item \emph{Plano de dados:} o \texttt{udpLoop} identifica datagramas vindos de um vizinho via \texttt{PeerByAddr} e passa esse vizinho como \texttt{exclude} a \texttt{State.Match}, impedindo a devolução pelo mesmo salto.
+\end{itemize}
+
+Nos saltos entre brokers, cada publicação viaja com o QoS efetivo $\min(\text{pubQoS},\allowbreak \max(\text{subQoS remotos}))$ anunciado pelo vizinho (ou com o próprio \texttt{pubQoS} em modo \texttt{TP2\_FLOODING=1}), garantindo entrega \texttt{G2} até aos subscritores \texttt{G2} sem promover fluxos \texttt{G1}. Se um broker vizinho deixar de confirmar datagramas durante \texttt{evict\_after}, é aplicada a mesma política de expulsão usada nos subscritores: a fila pendente é descartada para limitar o uso de memória e a sessão TCP é encerrada. De seguida, \texttt{peerDialLoop} restabelece automaticamente a ligação e \texttt{RegisterPeer} repõe as rotas através do \emph{snapshot} inicial, assumindo-se que mensagens emitidas durante uma partição mais longa do que \texttt{evict\_after} não são recuperadas.
+
+\subsection{Comparação com \emph{Flooding}, Limites de Escala e Topologias Cíclicas}
+
+Face ao \emph{flooding} com \emph{split horizon} --- onde cada publicação atravessa todas as ligações entre brokers mesmo sem subscritores interessados ---, a propagação de subscrições transfere o custo do plano de dados para o plano de controlo: ligações sem interesse registam zero datagramas UDP. Para permitir quantificação direta nas experiências, o broker inclui contadores persistentes por vizinho (\texttt{peerStats}: tramas de controlo enviadas\slash recebidas, dados enviados, retransmissões, dados recebidos e duplicados descartados, resumidos no \texttt{stderr} ao terminar) e o modo de comparação \texttt{TP2\_FLOODING=1}, que desativa a propagação de subscrições e difunde dados para todos os vizinhos exceto a origem.
+
+Esta deslocação de custo compensa sempre que o volume de publicações filtradas supera o número de atualizações de subscrição (cenário típico de telemetria contínua). Deixa de compensar em cenários de elevada volatilidade de subscrições (\emph{churn} intenso com raras publicações por subscrição), onde o tráfego TCP de anúncios e cancelamentos ultrapassaria a poupança no plano de dados.
+
+Por fim, quanto a topologias com ciclos (ex.: um triângulo \texttt{b1--b2--b3--b1}), os dois planos apresentam propriedades distintas. No \textbf{plano de dados}, a desduplicação em \texttt{FirstEvent} usa apenas o \texttt{message\_id} (imutável de ponta a ponta) sempre que o evento chega de um vizinho (\texttt{origin != nil}), mantendo um histórico de $2 \times 10\,000$ chaves porque publicações locais registam tanto a chave do salto (\texttt{Seq + message\_id}) como o \texttt{message\_id}; isto corta imediatamente qualquer tempestade de reencaminhamento num triângulo, mesmo com números de sequência dessincronizados por salto. Já no \textbf{plano de controlo}, o \emph{split horizon} por vizinho é exato em topologias acíclicas (como a linha de 3 brokers), mas não impede que três brokers em anel sustentem mutuamente um anúncio após um \texttt{unsubscribe} (fenómeno análogo ao \emph{count-to-infinity} em protocolos \emph{Distance Vector}). Suportar cancelamentos em grafos cíclicos exigiria acrescentar um vetor de caminho (\emph{path-vector} análogo ao atributo \texttt{AS\_PATH} do BGP) ou expiração por estado suave (\emph{soft-state}), complexidade dispensável numa topologia em linha.
+
+% ============================================================================
+\section{Implementação em Go e Contrato de Execução}
+\label{sec:impl}
+
+O código organiza-se sob \texttt{src/pkg/} em seis pacotes com fronteiras estritas: \texttt{config} (leitor determinístico sem valores por omissão, aceitando cadências decimais em \texttt{rate} e rejeitando chaves desconhecidas ou duplicadas), \texttt{protocol} (codificação binária, validação de tópicos\slash filtros e histórico circular), \texttt{logger} (escrita concorrente linha-a-linha em tempo Unix em milissegundos), \texttt{broker} (servidor TCP\slash UDP, índice de rotas e peering) e os clientes \texttt{publisher} e \texttt{subscriber}.
+
+A implementação incorpora otimizações orientadas a baixa latência, contenção mínima e segurança concorrente:
+\begin{itemize}
+\item \textbf{Partição de \emph{locks} (\emph{lock striping}):} a tabela de subscrições usa \texttt{sync.RWMutex} (\texttt{RLock} no caminho crítico de \texttt{Match}, \texttt{SubQoS} e \texttt{Acknowledge}), enquanto \texttt{FirstEvent} opera sob um \texttt{sync.Mutex} dedicado (\texttt{seenMu}). Deste modo, o registo de cada datagrama recebido no \texttt{udpLoop} não bloqueia o \emph{fan-out} nem a consulta de filtros pelos \texttt{senders} concorrentes.
+\item \textbf{Caminho rápido de memória e \emph{buffers} de 4\,MiB:} todos os \emph{sockets} UDP configuram \texttt{SetReadBuffer} e \texttt{SetWriteBuffer} para 4\,MiB, absorvendo rajadas no kernel. No \texttt{udpLoop}, tramas \texttt{TypeAck} são descodificadas diretamente sobre o \emph{buffer} de receção (zero alocações); apenas datagramas \texttt{TypeEventData} são copiados uma única vez e partilhados como fatia imutável pelas filas dos destinos, só sendo clonados em \texttt{RewriteEvent} no instante do envio.
+\item \textbf{Compilação concorrente atómica em \texttt{run.sh}:} o \emph{script} resolve os seus próprios caminhos a partir de qualquer diretoria, compila sem acesso à rede (\texttt{GOPROXY=off}, \texttt{GOCACHE} local) e valida a frescura do binário comparando o hash SHA-256 de todo o diretório \texttt{src/} com \texttt{bin/app.sum}. Quando vários processos arrancam em simultâneo, um bloqueio exclusivo \texttt{flock(1)} sobre \texttt{bin/.build.lock} serializa a compilação e é automaticamente libertado pelo kernel mesmo em caso de \texttt{SIGKILL}; o binário é instalado via \texttt{mv -f} atómico e lançado com \texttt{exec}, preservando o grupo de processos para entrega correta de \texttt{SIGSTOP}\slash\texttt{SIGCONT}.
+\end{itemize}
+
+% ============================================================================
+\section{Dry-Run do Protocolo}
+\label{sec:dryrun}
+
+Para concretizar o formato dos cabeçalhos e a evolução dos identificadores de salto e de ponta a ponta, a Fig.~\ref{fig:dryrun} apresenta uma execução simulada envolvendo o publicador \texttt{p1} (fluxo \texttt{north/station7/temperature}, \texttt{qos=2}), o broker \texttt{b1} (porta UDP 7311) e o subscritor \texttt{s1} (filtro \texttt{north/*}, \texttt{qos=1}, porta UDP 41002), incluindo a perda de um \texttt{TypeAck} no segundo salto.
+
+\begin{figure}[!htbp]
+\centering
+\begin{tikzpicture}[xscale=0.95, yscale=0.88,
+  >=Stealth,
+  actor/.style={draw, rounded corners=2pt, font=\scriptsize\bfseries, minimum width=2.1cm, minimum height=0.55cm},
+  msg/.style={font=\scriptsize, align=center, text width=4.6cm, inner sep=1pt},
+  note/.style={draw, dashed, rounded corners=1pt, font=\scriptsize, align=left, inner sep=2.5pt, fill=white}]
+\node[actor] (P) at (0,0) {p1 (Publisher)};
+\node[actor] (B) at (4.9,0) {b1 (Broker :7311)};
+\node[actor] (S) at (9.8,0) {s1 (Subscriber :41002)};
+\draw[gray] (P.south) -- (0,-13.2);
+\draw[gray] (B.south) -- (4.9,-13.2);
+\draw[gray] (S.south) -- (9.8,-13.2);
+\draw[->] (9.8,-1.3) -- node[above=1pt, msg]{\texttt{TypeHello (0x01)} \texttt{Seq=1}\\ \texttt{Role=2 ID="s1" UDP=41002}} (4.9,-1.3);
+\draw[->] (4.9,-2.3) -- node[above=1pt, msg]{\texttt{TypeResp (0x02)} \texttt{Flags=0x00}\\ \texttt{Seq=1 DATA\_PORT=7311}} (9.8,-2.3);
+\draw[->] (9.8,-3.3) -- node[above=1pt, msg]{\texttt{TypeSubscribe (0x04)} \texttt{Seq=2}\\ \texttt{qos=1 "north/*"}} (4.9,-3.3);
+\draw[->] (4.9,-4.3) -- node[above=1pt, msg]{\texttt{TypeResp (0x02)} \texttt{Flags=0x00}\\ \texttt{Seq=2}} (9.8,-4.3);
+\draw[->] (0,-5.3) -- node[above=1pt, msg]{\texttt{TypeHello (0x01)} \texttt{Seq=1}\\ \texttt{Role=1 ID="p1" UDP=52010}} (4.9,-5.3);
+\draw[->] (4.9,-6.3) -- node[above=1pt, msg]{\texttt{TypeResp (0x02)} \texttt{Flags=0x00}\\ \texttt{Seq=1 DATA\_PORT=7311}} (0,-6.3);
+\draw[->, dashed] (0,-7.3) -- node[above=1pt, msg]{\texttt{EventData (0x03)} \texttt{Flags=2 Seq=0}\\ \texttt{mid="p1-a3f19c02-0"}} (4.9,-7.3);
+\draw[->, dashed] (4.9,-8.3) -- node[above=1pt, msg]{\texttt{TypeAck (0x06)} \texttt{Seq=0}\\ \texttt{mid="p1-a3f19c02-0"}} (0,-8.3);
+\node[note] at (4.9,-9.0) {\texttt{FirstEvent=true}; \texttt{Match} $\to$ \texttt{s1}; \texttt{effQoS}=$\min(2,1)=1$; \texttt{sub.seq}=0};
+\draw[->, dashed] (4.9,-10.0) -- node[above=1pt, msg]{\texttt{EventData (0x03)} \texttt{Flags=1 Seq=0}\\ \texttt{mid="p1-a3f19c02-0"}} (9.8,-10.0);
+\draw[->, dashed, red] (9.8,-10.7) -- node[above=1pt, msg, black]{\texttt{TypeAck (0x06)} \texttt{Seq=0} (\textcolor{red}{perdido})} (7.4,-10.8);
+\node[red, font=\small\bfseries] at (7.2,-10.7) {$\times$};
+\draw[->, dashed] (4.9,-11.7) -- node[above=1pt, msg]{\emph{RTO=200\,ms}: retx \texttt{EventData}\\ \texttt{Flags=1 Seq=0 mid="p1-a3f19c02-0"}} (9.8,-11.7);
+\draw[->, dashed] (9.8,-12.7) -- node[above=1pt, msg]{\texttt{TypeAck (0x06)} \texttt{Seq=0}\\ \texttt{mid="p1-a3f19c02-0"}} (4.9,-12.7);
+\end{tikzpicture}
+\caption{Execução simulada (\emph{dry run}) com valores dos campos em SubControl (linhas contínuas) e EventCast (linhas tracejadas), evidenciando negociação de QoS, reescrita de \texttt{Seq} por salto e recuperação após perda de \texttt{TypeAck}.}
+\label{fig:dryrun}
+\end{figure}
+
+O comportamento observável nos quatro momentos críticos do diagrama confirma a separação de responsabilidades:
+\begin{enumerate}
+\item \textbf{Estabelecimento prévio:} ambos os clientes concluem o \emph{handshake} TCP e o subscritor regista \texttt{north/*} antes da emissão do primeiro datagrama UDP.
+\item \textbf{Primeiro salto:} \texttt{p1} escreve a linha no seu registo e emite \texttt{TypeEventData} (\texttt{Seq=0}, \texttt{Flags=2}, \texttt{PayloadLen=57}, \texttt{Magic=0x54}, \texttt{message\_id="p1-a3f19c02-0"}). O broker devolve imediatamente o \texttt{TypeAck} com \texttt{Seq=0}.
+\item \textbf{Segundo salto e reescrita:} \texttt{FirstEvent(0, "p1-a3f19c02-0", false)} aceita o evento e regista ambas as chaves no histórico; \texttt{Match} devolve \texttt{s1} com \texttt{qos=1}. O \texttt{sender} de \texttt{s1} calcula o QoS efetivo $\min(2,1)=1$, reescreve \texttt{Flags=1} e o seu próprio \texttt{Seq=0}, preservando \texttt{message\_id}.
+\item \textbf{Perda de ACK e semântica G1 vs.\ G2:} \texttt{s1} regista a primeira entrega (\emph{commit-before-ACK}) e emite o \texttt{TypeAck}, que se perde na rede. Expirado o \texttt{RTOInitial} (200\,ms), o broker retransmite exatamente o mesmo datagrama (\texttt{Seq=0}) e aplica \emph{backoff} a \texttt{rto} e \texttt{baseRTO}. Porque \texttt{Flags=1} (G1), \texttt{s1} volta a registar a segunda chegada e confirma-a; se o QoS efetivo fosse G2 (\texttt{Flags=2}), \texttt{s1} encontraria \texttt{"p1-a3f19c02-0"} no seu histórico circular e confirmaria o datagrama sem duplicar a linha no registo. Num cenário multi-broker (\texttt{b1--b2--b3}), o salto \texttt{b1}$\to$\texttt{b2} segue exatamente o mesmo padrão de \texttt{RewriteEvent} e \texttt{TypeAck}, mantendo \texttt{message\_id} inalterado até ao subscritor final.
+\end{enumerate}
+
+% ============================================================================
+\section{Validação Experimental e Análise de Capturas}
+\label{sec:validacao}
+
+A verificação funcional e concorrente do sistema foi efetuada através da análise estática (\texttt{go vet ./...}), da suite de testes unitários e de componentes com o detetor de condições de corrida do Go (\texttt{go test -race ./...}, cobrindo \emph{Selective Repeat}, \emph{commit-before-ACK}, filtragem local pós-\texttt{UNSUBSCRIBE}, reinício de publicador com o mesmo \texttt{--id}, rejeição de \emph{peers} desconhecidos e corte de ciclos em triângulo de brokers) e de 27 verificações de integração ponta-a-ponta via \texttt{run.sh} (cobrindo contrato de execução, fragmentação\slash coalescência TCP, negociação G1\slash G2, filtros sobrepostos, ações \texttt{at}, \texttt{SIGSTOP}\slash\texttt{SIGCONT}, expulsão por \texttt{evict\_after} e encaminhamento em linha de 3 brokers), executando todas sem avisos nem falhas.
+
+\subsection{Cenários e Capturas de Rede no Emulador CORE}
+\label{sec:capturas}
+
+A topologia oficial do CORE tem quatro \emph{routers} em anel com OSPFv2 e cinco LANs (\texttt{10.0.1.0/24} a \texttt{10.0.5.0/24}); os brokers \texttt{broker1}, \texttt{broker2} e \texttt{broker3} formam a linha \texttt{broker1}\,---\,\texttt{broker2}\,---\,\texttt{broker3}, com enlaces \texttt{L2} e \texttt{L3} entre vizinhos consecutivos. A perda e o atraso são injetados com \texttt{tc netem} nos enlaces (\texttt{delay 60ms loss 15\%} em \texttt{L1} nos cenários sob perda).
+
+\textbf{Fiabilidade sob perda (\texttt{G1} \emph{vs.}\ \texttt{G2}) e isolamento de subscritores lentos.}
+Sob perda de 15\% e atraso de 60\,ms em \texttt{L1} (40 publicações), o mecanismo de \emph{Selective Repeat} recuperou 100\% das mensagens nos dois níveis de garantia (Fig.~\ref{fig:sr}): em \texttt{G1} (\texttt{t2}), o subscritor registou 53 entradas (40 únicas e 13 duplicados resultantes de retransmissões), enquanto em \texttt{G2} (\texttt{t3}) registou exatamente 40 entradas (40 únicas e 0 duplicados), confirmando a desduplicação aplicacional no recetor. No ensaio de suspensão de processos (\texttt{t4}, 20 publicações), \texttt{sub1} foi suspenso com \texttt{SIGSTOP} durante 8\,s ($>\texttt{evict\_after}$) e acabou expulso pelo \texttt{broker1} com encerramento da sessão TCP (registando apenas as 8 mensagens anteriores à suspensão), sem bloquear a entrega a \texttt{sub2}, que foi suspenso durante 2\,s ($<\texttt{evict\_after}$) e recuperou as 20/20 mensagens sem perdas nem duplicados após \texttt{SIGCONT}.
+
+\textbf{Propagação de subscrições \emph{vs.}\ \texttt{TP2\_FLOODING=1}.}
+A Tabela~\ref{tab:peerstats} reúne os contadores \texttt{peerStats} medidos nos enlaces \texttt{L2} e \texttt{L3} para o mesmo cenário de 40 publicações (20 em \texttt{north/*} e 20 em \texttt{south/*}, com \texttt{sub1} ligado a \texttt{broker3} apenas durante uma janela dinâmica \texttt{at} de 8\,s). Com propagação de subscrições, atravessam cada enlace exatamente os 8 datagramas de dados correspondentes à janela ativa (o mínimo teórico), face a 40 datagramas em \emph{flooding}, mediante apenas duas tramas TCP de controlo adicionais por enlace; a Fig.~\ref{fig:fase4} ilustra este contraste diretamente nas capturas do enlace \texttt{L2} (\texttt{t6} e \texttt{t7}).
+
+\begin{table}[!htbp]
+\caption{Contadores \texttt{peerStats} medidos nos enlaces \texttt{L2} e \texttt{L3} (40 publicações totais; 8 na janela de subscrição ativa).}
+\label{tab:peerstats}
+\centering
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\textwidth}{@{}>{\RaggedRight}p{3.6cm}l*{4}{>{\centering\arraybackslash}X}@{}}
+\toprule
+\textbf{Modo} & \textbf{Enlace} & \texttt{ctrl\_sent} & \texttt{ctrl\_recv} & \texttt{data\_sent} & \texttt{data\_retx} \\
+\midrule
+Propagação de subscrições & \texttt{L2} & 4 & 4 & 8 & 0 \\
+ & \texttt{L3} & 4 & 4 & 8 & 0 \\
+\addlinespace
+\texttt{TP2\_FLOODING=1} & \texttt{L2} & 2 & 2 & 40 & 0 \\
+ & \texttt{L3} & 2 & 2 & 40 & 0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Evidências de captura.}
+As Figs.~\ref{fig:evid}, \ref{fig:sr} e~\ref{fig:fase4} apresentam as capturas de rede recolhidas no emulador CORE com \texttt{tcpdump} e inspecionadas no \texttt{Wireshark}, validando respetivamente o estabelecimento de sessão e filtragem nas Fases~1 e~3, o comportamento do \emph{Selective Repeat} em \texttt{G1}\slash\texttt{G2} sob perda e o encaminhamento multi-broker da Fase~4.
+
+\begin{figure}[!htbp]
+\centering
+\newcommand{\evidbox}[3]{%
+  \begin{minipage}[t]{0.485\textwidth}
+  \vspace{0pt}
+  \centering
+  \parbox[c][3.6cm][c]{\linewidth}{\centering\includegraphics[width=\linewidth,height=3.6cm,keepaspectratio]{#1}}\\[3pt]
+  \footnotesize #2\\ #3
+  \end{minipage}}
+\includegraphics[width=0.88\linewidth]{figuras/fig_t1_tcp_handshake_udp.png}\\[3pt]
+{\footnotesize \textbf{(a)} \texttt{SubControl} TCP antes de \texttt{EventCast} UDP (\texttt{t1}) --- \texttt{(tcp.port == 7100 \&\& tcp.len $>$ 0) || udp.port == 7101}}\\[8pt]
+\evidbox{figuras/fig_t5_unsubscribe.png}{\textbf{(b)} Corte após \texttt{TypeUnsubscribe} (\texttt{t5})}{\texttt{(tcp.port == 7350 \&\& tcp.len $>$ 0) || (udp.port == 7351 \&\& udp.payload[0] == 0x03)}}\hfill
+\evidbox{figuras/fig_t5_filtros_sobrepostos.png}{\textbf{(c)} Entrega única com filtros sobrepostos (\texttt{t5})}{\texttt{udp.port == 7351 \&\& (udp.payload[0] == 0x03 || udp.payload[0] == 0x06)}}
+\caption{Capturas de rede em \texttt{broker1:eth0} (Fases~1 e~3): (a)~sessão TCP (\texttt{TypeHello}\slash\texttt{TypeSubscribe}) concluída antes do primeiro datagrama UDP e encerramento com \texttt{TypeBye}; (b)~corte imediato de \texttt{EventData} para \texttt{sub1} após os \texttt{TypeUnsubscribe} aos 15{,}76\,s (pacotes 67--71), mantendo-se \texttt{pub1} a emitir (74--103) e zero entregas a \texttt{sub2}; (c)~um único \texttt{EventData} por publicação apesar dos filtros sobrepostos \texttt{north/*} e \texttt{north/station7/*}.}
+\label{fig:evid}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figuras/fig_t2_selective_repeat_g1.png}\\[3pt]
+{\footnotesize \textbf{(a)} \emph{Selective Repeat} em \texttt{G1} (\texttt{t2}, \texttt{Seq} em \texttt{0301XXXX}) --- \texttt{udp.port == 7201 \&\& udp.payload[0] == 0x03 \&\& ip.src == 10.0.3.20}}\\[8pt]
+\includegraphics[width=\linewidth]{figuras/fig_t3_selective_repeat_g2.png}\\[3pt]
+{\footnotesize \textbf{(b)} \emph{Selective Repeat} em \texttt{G2} (\texttt{t3}, \texttt{Seq} em \texttt{0302XXXX}) --- \texttt{udp.port == 7211 \&\& udp.payload[0] == 0x03 \&\& ip.src == 10.0.3.20}}
+\caption{Comportamento do \emph{Selective Repeat} sob perda de 15\% e atraso de 60\,ms em \texttt{L1} (\texttt{broker1} $\to$ \texttt{sub1}): (a)~em \texttt{G1} (\texttt{0301XXXX}), a janela continua a avançar enquanto apenas o \texttt{Seq=0005} perdido é retransmitido (pacotes 45 e 72), produzindo 13 duplicados no registo do subscritor; (b)~em \texttt{G2} (\texttt{0302XXXX}), apenas o \texttt{Seq=0000} perdido é retransmitido (pacotes 27, 47 e 58), mantendo-se 0 duplicados no registo graças à desduplicação por \texttt{message\_id}.}
+\label{fig:sr}
+\end{figure}
+
+\begin{figure}[!htbp]
+\centering
+\includegraphics[width=\linewidth]{figuras/fig_t6_propagacao.png}\\[3pt]
+{\footnotesize \textbf{(a)} Propagação de subscrições (\texttt{t6}) --- \texttt{ip.addr == 10.0.3.20 \&\& ((tcp.port in \{7401, 7402\} \&\& tcp.len $>$ 0) || (udp.port == 7412 \&\& udp.payload[0] == 0x03))}}\\[8pt]
+\includegraphics[width=\linewidth]{figuras/fig_t7_flooding.png}\\[3pt]
+{\footnotesize \textbf{(b)} Modo \texttt{TP2\_FLOODING=1} (\texttt{t7}) --- \texttt{ip.addr == 10.0.3.20 \&\& ((tcp.len $>$ 0) || (udp \&\& udp.payload[0] == 0x03))}}
+\caption{Comparação de tráfego no enlace \texttt{L2} (\texttt{broker1}\,$\leftrightarrow$\,\texttt{broker2}, capturado em \texttt{broker2:eth0}, cf.\ Tabela~\ref{tab:peerstats}): (a)~em \texttt{t6} (propagação de subscrições), atravessam o enlace apenas os 8 datagramas \texttt{EventData} da janela ativa \texttt{at} após o anúncio TCP (pacotes 57--59) e o fluxo cessa após o \texttt{TypeUnsubscribe} (101--103); (b)~em \texttt{t7} (\texttt{TP2\_FLOODING=1}), não há controlo de rotas e atravessam o enlace todos os 40 datagramas de ambos os tópicos (\texttt{north/*} e \texttt{south/*}).}
+\label{fig:fase4}
+\end{figure}
+
+\FloatBarrier
+
+% ============================================================================
+\section{Conclusão}
+\label{sec:conclusao}
+
+O sistema desenvolvido cumpre integralmente os requisitos das quatro fases do projeto, mostrando que a separação entre controlo fiável sobre TCP e transporte de dados sobre UDP permite conciliar baixa sobrecarga, garantias de entrega diferenciadas (\texttt{G1} e \texttt{G2}), isolamento de subscritores lentos e encaminhamento seletivo entre múltiplos brokers. O \emph{Selective Repeat} com RTO adaptativo, o índice $O(1)$ e o \emph{split horizon} garantem robustez sob perdas e escalabilidade na rede sobreposta.
+
+\end{document}
